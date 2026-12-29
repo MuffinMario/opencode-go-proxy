@@ -1,5 +1,7 @@
 # OpenCode Go Proxy
 
+## Disclaimer: The commits created in this fork (MuffinMario/opencode-go-proxy) are **100% maintained by AI**. **No guarantee is given**! This fork aims to fix the compatibility issues with newer Codex versions and cross provider agent collaboration (GPT<->OpenCode Providers). Check [Optional cross-provider agent bridge](#Optional-cross-provider-agent-bridge) for relevant changes to cross agentic collaboration (opt-in).
+
 [![CI](https://github.com/kartikkabadi/opencode-go-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/kartikkabadi/opencode-go-proxy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
@@ -87,10 +89,70 @@ official desktop installer. Run `opencode-go-proxy config enable` once, start
 the loopback proxy, fully quit and reopen Codex, and select an
 `opencode-go/<model-id>` entry.
 
-The config command edits only its marker-delimited block in Codex's existing
-configuration. It preserves unrelated settings, native ChatGPT authorization,
-sessions, and desktop state. Run `opencode-go-proxy config disable` to remove
-only that managed block.
+The config command preserves unrelated settings, native ChatGPT authorization,
+sessions, and desktop state. `opencode-go-proxy config disable` removes the
+proxy's managed block and the optional bridge registration, if present.
+
+### Optional cross-provider agent bridge
+
+If a native parent sends a task that a routed agent sees as “Encrypted subagent
+payload unavailable”, use the bridge for a **new text-only task**. It starts
+a separate Codex App Server conversation via the local proxy. It does not read
+the parent chat, recover an earlier assignment, or replace native collaboration.
+It is **off by default**; normal proxy setup and `config enable` do not install it.
+
+With the proxy running, use a persistent installation (from a checkout, use
+`.venv/bin/opencode-go-proxy` after `uv sync`) and a Codex CLI with App Server:
+
+```bash
+opencode-go-proxy agent-bridge enable
+opencode-go-proxy agent-bridge status --json
+```
+
+Restart Codex and open a new chat. For example, ask:
+
+> Use the opencode_agent_bridge MCP server to ask opencode-go/deepseek-v4.1-flash
+> to compare these two snippets. Wait for its answer, then close the worker.
+
+Supply the snippets in the request. The worker starts in an empty directory
+with a private Codex home, read-only sandbox, shell and web search disabled,
+and no inherited user MCP servers. It cannot work on the parent checkout.
+Review the text before approving: the selected provider receives your message
+and conversation history and its normal usage charges apply. Use native
+collaboration for native models. Bridge workers are not native sidebar agents.
+
+| MCP tool | Arguments and behavior |
+|---|---|
+| `spawn_agent` | `model` (known `opencode-go/…` or `zen/…`), `message`; returns a `target` ID. |
+| `wait_agent` | `target`, optional `timeout_ms` (default 20000, max 60000; 0 polls). Returns status and the latest partial or final reply. |
+| `send_message` | `target`, `message`; steers a running turn. |
+| `followup_task` | `target`, `message`; starts a new turn on an idle worker, reloading history if needed. |
+| `interrupt_agent` | `target`; requests cancellation. Use `wait_agent` to confirm. |
+| `list_agents` | Lists this bridge process's worker IDs and states. |
+| `resume_agent` | `target`; reloads an idle worker without sending another message. |
+| `close_agent` | `target`; stops the worker, deletes its temporary state and frees its slot. |
+
+Workers are lazy. After 300 idle seconds a worker process exits, but its private
+history and slot remain until closed or the MCP server exits. Use `wait_agent`
+for updates; the bridge does not push notifications to the parent. Messages
+and returned replies are limited to 65,536 characters; `truncated` flags clipped
+replies. Targets belong to the MCP process, not to an individual chat if a
+client shares that process. Close workers after use.
+
+```bash
+# Optional overrides, saved when enabling. Only loopback HTTP URLs are accepted.
+opencode-go-proxy agent-bridge enable --max-agents 4 --idle-seconds 300 \
+  --base-url http://127.0.0.1:8787/v1 --codex-bin /usr/bin/codex
+
+# Remove only the bridge, then restart Codex.
+opencode-go-proxy agent-bridge disable
+```
+
+`enable` records the current Python interpreter and Codex executable in a
+separate managed `[mcp_servers.opencode_agent_bridge]` block with approval
+prompts. Re-run it if the installation moves. It refuses to overwrite an
+existing user-owned server. `agent-bridge serve` (also the default action)
+speaks MCP over stdio; no new listening port is opened.
 
 ## Available models
 
@@ -587,8 +649,8 @@ All commands run as subcommands of the console script, for example `opencode-go-
   `~/.codex/config.toml` (`# BEGIN opencode-go-proxy-managed` to
   `# END opencode-go-proxy-managed`): enable writes `openai_base_url` and
   `model_catalog_json` and never replaces user-owned values, disable removes
-  only the managed block (and deletes the file when the block was its only
-  content), and Codex Voice realtime keys are preserved on native endpoints
+  the managed proxy and optional bridge blocks (and deletes the file when
+  nothing else remains), and Codex Voice realtime keys are preserved on native endpoints
   unless you set them yourself. Point it at another file for testing with
   `OPENCODE_GO_PROXY_CONFIG_PATH`.
 - `smoke-test [--base-url URL]` - posts one marker prompt to the local proxy at

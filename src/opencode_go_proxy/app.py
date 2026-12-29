@@ -571,7 +571,10 @@ def handle_chat_completions_request(handler: ResponsesProxyHandler, payload: Jso
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Codex Responses API shim for OpenAI Chat Completions upstreams")
+    parser = argparse.ArgumentParser(
+        description="Codex Responses API shim for OpenAI Chat Completions upstreams",
+        epilog="Optional routed-agent MCP server: opencode-go-proxy agent-bridge --help",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--bind", default=os.environ.get("OPENCODE_GO_PROXY_BIND", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("OPENCODE_GO_PROXY_PORT", "8787")))
@@ -652,6 +655,10 @@ def main(argv: list[str] | None = None) -> None:
     # Operational subcommands must be reachable from the installed console
     # script (entry point is app:main), not only via python -m. Dispatch them
     # before any server startup.
+    if args_list and args_list[0] == "agent-bridge":
+        from . import agent_bridge
+
+        sys.exit(agent_bridge.main(args_list[1:]))
     if "--refresh-catalog" in args_list or os.environ.get("OPENCODE_GO_PROXY_REFRESH_CATALOG") == "1":
         args_list = [a for a in args_list if a != "--refresh-catalog"]
         from . import catalog

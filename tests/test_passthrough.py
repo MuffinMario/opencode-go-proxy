@@ -445,7 +445,7 @@ def test_relay_native_preserves_tool_schemas_and_normalizes_encrypted_parts_befo
 
     class FakeResponse:
         status = 200
-        headers = {"content-type": "application/json"}
+        headers: ClassVar[dict[str, str]] = {"content-type": "application/json"}
 
         def read(self) -> bytes:
             return b'{"id":"resp_ok","status":"completed","output":[]}'

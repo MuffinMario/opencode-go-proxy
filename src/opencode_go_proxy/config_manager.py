@@ -1,7 +1,7 @@
 """Managed ~/.codex/config.toml block: enable, disable, status.
 
-The proxy owns exactly one marker-commented block in the root of Codex
-config.toml:
+The proxy owns a marker-commented block in the root of Codex config.toml
+and optionally a separately marked agent-bridge MCP table:
 
     # BEGIN opencode-go-proxy-managed
     openai_base_url = "http://127.0.0.1:8787/v1"
@@ -48,6 +48,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 from .meter import state_dir
 
@@ -66,6 +67,9 @@ PROBE_TIMEOUT_SEC = 30
 
 START_MARKER = "# BEGIN opencode-go-proxy-managed"
 END_MARKER = "# END opencode-go-proxy-managed"
+
+BRIDGE_NAME = "opencode_agent_bridge"
+BRIDGE_MARKERS = ("# BEGIN opencode-go-proxy-agent-bridge", "# END opencode-go-proxy-agent-bridge")
 
 REALTIME_CALL_KEY = "experimental_realtime_webrtc_call_base_url"
 REALTIME_WS_KEY = "experimental_realtime_ws_base_url"
@@ -134,7 +138,7 @@ def _split_root(contents: str) -> tuple[list[str], list[str]]:
     """Root lines (before the first [table]) and everything from there on."""
     lines = contents.split("\n")
     for index, line in enumerate(lines):
-        if re.match(r"^\s*\[", line):
+        if re.match(r"^\s*\[", line) or line.strip() == BRIDGE_MARKERS[0]:
             return lines[:index], lines[index:]
     return lines, []
 
@@ -267,19 +271,22 @@ def _render(root_lines: list[str], table_lines: list[str]) -> str:
     return "\n".join(parts).rstrip() + "\n"
 
 
-def _block_bounds(contents: str) -> tuple[int, int] | None:
+def _block_bounds(contents: str, markers: tuple[str, str] = (START_MARKER, END_MARKER)) -> tuple[int, int] | None:
     """(start, end) line indexes of the managed block, or None when absent."""
+    opening, closing = markers
     lines = contents.split("\n")
-    starts = [i for i, line in enumerate(lines) if line.strip() == START_MARKER]
-    ends = [i for i, line in enumerate(lines) if line.strip() == END_MARKER]
+    starts = [i for i, line in enumerate(lines) if line.strip() == opening]
+    ends = [i for i, line in enumerate(lines) if line.strip() == closing]
     if len(starts) > 1:
-        raise ConfigError(f"config.toml has {len(starts)} '{START_MARKER}' blocks; refusing to guess")
+        raise ConfigError(f"config.toml has {len(starts)} '{opening}' blocks; refusing to guess")
+    if len(ends) > 1:
+        raise ConfigError(f"config.toml has multiple closing markers for {opening}; refusing to guess")
     if not starts:
         if ends:
-            raise ConfigError(f"config.toml has a stray '{END_MARKER}' without its opening marker; refusing to guess")
+            raise ConfigError(f"config.toml has a stray '{closing}' without its opening marker; refusing to guess")
         return None
     if not ends:
-        raise ConfigError(f"config.toml has '{START_MARKER}' without '{END_MARKER}'; refusing to guess")
+        raise ConfigError(f"config.toml has '{opening}' without '{closing}'; refusing to guess")
     start, end = starts[0], ends[0]
     if end < start:
         raise ConfigError("config.toml managed block is malformed (END before BEGIN); refusing to guess")
@@ -288,8 +295,8 @@ def _block_bounds(contents: str) -> tuple[int, int] | None:
     return start, end
 
 
-def _without_block(contents: str) -> str:
-    bounds = _block_bounds(contents)
+def _without_block(contents: str, markers: tuple[str, str] = (START_MARKER, END_MARKER)) -> str:
+    bounds = _block_bounds(contents, markers)
     if bounds is None:
         return contents
     start, end = bounds
@@ -395,10 +402,9 @@ def disable() -> dict[str, object]:
             contents = handle.read()
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
-    bounds = _block_bounds(contents)
-    if bounds is None:
+    cleaned = _without_block(_without_block(contents, BRIDGE_MARKERS))
+    if cleaned == contents:
         return {"action": "disable", "path": path, "changed": False, "file_removed": False}
-    cleaned = _without_block(contents)
     if not cleaned.strip():
         _backup_config(path, contents)
         os.unlink(path)
@@ -409,6 +415,47 @@ def disable() -> dict[str, object]:
         _backup_config(path, contents)
         _atomic_write(path, rendered)
     return {"action": "disable", "path": path, "changed": True, "file_removed": False}
+
+
+def configure_bridge(action: str, *, command: str = "", args: list[str] | None = None) -> dict[str, object]:
+    """Edit only the explicitly opted-in MCP table, independent of the proxy block."""
+    path = config_path()
+    contents = ""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            contents = handle.read()
+    bounds = _block_bounds(contents, BRIDGE_MARKERS)
+    managed = bounds is not None
+    if action == "status":
+        return {"path": path, "managed": managed}
+    clean = contents
+    if bounds:
+        start, end = bounds
+        lines = contents.split("\n")
+        # Also remove the blank separator we add before the table.
+        clean = "\n".join(lines[:max(0, start - 1)] + lines[end + 1:])
+    rendered = clean
+    if action == "enable":
+        if BRIDGE_NAME in tomllib.loads(clean).get("mcp_servers", {}):
+            raise ConfigError(f"refusing to overwrite user-owned mcp_servers.{BRIDGE_NAME}")
+        block = "\n".join([
+            BRIDGE_MARKERS[0], f"[mcp_servers.{BRIDGE_NAME}]",
+            f"command = {json.dumps(command, ensure_ascii=False)}",
+            f"args = {json.dumps(args, ensure_ascii=False)}",
+            'default_tools_approval_mode = "prompt"', 'tool_timeout_sec = 120', BRIDGE_MARKERS[1],
+        ])
+        prefix = clean + ("" if clean.endswith("\n") else "\n") if clean else ""
+        rendered = (prefix + "\n" if prefix else "") + block + "\n"
+    elif action != "disable":
+        raise ConfigError("expected enable, disable or status")
+    if rendered != contents:
+        tomllib.loads(rendered)  # Do not publish a conflicting or invalid table.
+        _backup_config(path, contents)
+        if rendered.strip():
+            _atomic_write(path, rendered)
+        else:
+            os.unlink(path)
+    return {"path": path, "managed": action == "enable", "changed": rendered != contents}
 
 
 def status() -> dict[str, object]:

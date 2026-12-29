@@ -2,10 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- Opt-in `agent-bridge` MCP server for text-only Go and Zen delegation through
+  isolated Codex App Server workers. Supports live steering, partial and final
+  replies, follow-ups, cancellation, idle unloading and resumption. Enable with
+  `opencode-go-proxy agent-bridge enable`; normal setup leaves it off.
+
 ### Fixed
 
-- Preserve Codex v2 subagent assignments, follow-ups, and replies across routed
-  and native models. Routed requests strip Codex's non-standard `encrypted: true`
+- Preserve readable Codex v2 subagent assignments, follow-ups, and replies.
+  Routed requests strip Codex's non-standard `encrypted: true`
   tool-parameter marker so routed models emit readable plaintext task text,
   while native passthrough preserves the marker so reserved collaboration
   functions match the ChatGPT backend's configured schemas. Plaintext
