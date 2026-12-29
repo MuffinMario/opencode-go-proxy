@@ -24,6 +24,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
+from .codex_wire import strip_encrypted_schema_markers
 from .meter import state_dir
 
 Json = dict[str, Any]
@@ -78,7 +79,7 @@ def ensure_object_parameters(parameters: Any) -> Json:
 def _normalize_tool(flat_name: str, description: Any, parameters: Any) -> Json:
     """One codex_app function entry -> the chat function shape the proxy emits."""
     desc = description if isinstance(description, str) else ""
-    params = ensure_object_parameters(parameters)
+    params = ensure_object_parameters(strip_encrypted_schema_markers(parameters))
     return {"type": "function", "function": {"name": flat_name, "description": desc, "parameters": params}}
 
 
@@ -90,7 +91,7 @@ def _normalize_snapshot_entry(tool: Any) -> Any:
     if not isinstance(function, dict):
         return tool
     parameters = function.get("parameters")
-    normalized = ensure_object_parameters(parameters)
+    normalized = ensure_object_parameters(strip_encrypted_schema_markers(parameters))
     if normalized is parameters:
         return tool
     return {**tool, "function": {**function, "parameters": normalized}}

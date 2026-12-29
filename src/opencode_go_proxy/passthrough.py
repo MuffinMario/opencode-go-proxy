@@ -21,6 +21,10 @@ from collections.abc import Callable
 from http import HTTPStatus
 from typing import Any
 
+from .codex_wire import (
+    is_opaque_encrypted_content,
+    normalize_encrypted_content_parts,
+)
 from .config import ProxyConfig
 from .errors import ProxyError
 from .meter import record_usage_event
@@ -161,7 +165,11 @@ def _sanitize_input_items(payload: Json) -> Json:
        answers 400 ("encrypted content could not be verified").
     2. ``context_compaction`` items are the app's turn-item type, not a valid
        native input type; without a decodable summary they are dropped.
-    3. Remaining item ids are stripped. With ``store: false`` the backend
+    3. Plaintext values in ``encrypted_content`` parts (from Go/Zen history)
+       become normal text parts. The native backend treats that field as
+       ciphertext and rejects plaintext with ``invalid_encrypted_content``;
+       genuine opaque ciphertext is preserved.
+    4. Remaining item ids are stripped. With ``store: false`` the backend
        404s on ids it did not issue; the Go translation synthesizes
        ``rs_<hex>`` / ``msg_<hex>`` ids, so a provider switch after a Go
        compaction would fail on those ids. ``call_id`` (tool pairing) and
@@ -174,7 +182,18 @@ def _sanitize_input_items(payload: Json) -> Json:
     sanitized: list[Any] = []
     for item in input_value:
         if isinstance(item, dict) and item.get("type") in {"compaction", "context_compaction"}:
-            summary = _decode_proxy_summary(item.get("encrypted_content"))
+            encrypted = item.get("encrypted_content")
+            summary = _decode_proxy_summary(encrypted)
+            if (
+                summary is None
+                and item.get("type") == "compaction"
+                and isinstance(encrypted, str)
+                and encrypted
+                and not is_opaque_encrypted_content(encrypted)
+            ):
+                # A plaintext summary from a non-native model is still useful
+                # context; do not pass it through as ciphertext.
+                summary = encrypted
             if summary is not None:
                 sanitized.append(
                     {
@@ -191,14 +210,58 @@ def _sanitize_input_items(payload: Json) -> Json:
                 continue
             if item.get("type") == "context_compaction":
                 continue
-        if (
-            isinstance(item, dict)
-            and "id" in item
-            and item.get("type") != "item_reference"
-        ):
-            item = {key: value for key, value in item.items() if key != "id"}
-        sanitized.append(item)
+            if not is_opaque_encrypted_content(encrypted):
+                # A compaction item without a usable native ciphertext cannot
+                # be hydrated by the backend.
+                continue
+
+        if not isinstance(item, dict):
+            sanitized.append(item)
+            continue
+
+        updated = item
+
+        if isinstance(updated.get("content"), list):
+            content = normalize_encrypted_content_parts(updated["content"], keep_opaque=True)
+            if content is not updated["content"]:
+                updated = {**updated, "content": content}
+
+        if isinstance(updated.get("output"), list):
+            output = normalize_encrypted_content_parts(updated["output"], keep_opaque=True)
+            if output is not updated["output"]:
+                updated = {**updated, "output": output}
+
+        if "encrypted_content" in updated:
+            encrypted = updated.get("encrypted_content")
+            if encrypted is not None and not is_opaque_encrypted_content(encrypted):
+                # Never relay a plaintext value as an encrypted payload. For a
+                # plain message with no other content, surface the value as
+                # text so the model can still use it.
+                updated = {key: value for key, value in updated.items() if key != "encrypted_content"}
+                if (
+                    updated.get("type") == "message"
+                    and not updated.get("content")
+                    and isinstance(encrypted, str)
+                    and encrypted
+                ):
+                    updated["content"] = [{"type": "input_text", "text": encrypted}]
+
+        if "id" in updated and updated.get("type") != "item_reference":
+            updated = {key: value for key, value in updated.items() if key != "id"}
+
+        sanitized.append(updated)
     return {**payload, "input": sanitized}
+
+
+def _sanitize_native_payload(payload: Json) -> Json:
+    """Prepare a native Responses payload without exposing invalid ciphertext.
+
+    Codex's ``encrypted: true`` tool-schema markers are backend-reserved
+    metadata and must remain verbatim on the native path; the backend rejects
+    reserved collaboration functions whose schemas do not match. Marker
+    removal applies only to routed OpenCode Go and Zen requests.
+    """
+    return _sanitize_input_items(payload)
 
 
 def _require_https(base_url: str) -> None:
@@ -325,7 +388,7 @@ def relay_native_request(
     """
     started = time.time()
     model = payload.get("model") or "unknown"
-    payload = _sanitize_input_items(payload)
+    payload = _sanitize_native_payload(payload)
     base_url = resolve_native_base_url()
     _require_https(base_url)
     responses_path = resolve_native_responses_path()

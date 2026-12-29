@@ -658,6 +658,17 @@ through their translation paths. Unknown IDs are rejected. Run
 Only set the native base URL override to an endpoint you trust with the
 client's native Codex authorization.
 
+Before a routed OpenCode Go or Zen model sees a request, the proxy removes
+Codex's non-standard `encrypted: true` annotations from tool parameter schemas.
+That keeps collaboration task text plaintext across those providers instead of
+producing backend-only encrypted arguments. Native passthrough preserves those
+markers verbatim because the ChatGPT backend requires reserved collaboration
+functions such as `collaboration.followup_task` to match its configured schema.
+Plaintext `encrypted_content` parts from Go/Zen history are promoted to ordinary
+text on the native relay, while genuine backend ciphertext is kept opaque on
+native turns and replaced with a clear placeholder on models that cannot
+decrypt it.
+
 The relay posts to `{base}/responses` (Codex appends `/responses` to its
 already-versioned base URL), overridable with
 `OPENCODE_GO_PROXY_NATIVE_RESPONSES_PATH`. The client's Codex identity headers

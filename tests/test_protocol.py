@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import tempfile
@@ -37,6 +38,126 @@ class ProtocolTests(unittest.TestCase):
                 self.assertTrue(message["content"].startswith(header))
                 self.assertTrue(message["content"].endswith(body))
                 self.assertEqual(item["content"][1]["type"], "encrypted_content")
+
+    def test_opaque_agent_payload_is_not_exposed_as_plaintext(self) -> None:
+        raw = (
+            b"\x80"
+            + (1798531141).to_bytes(8, "big")
+            + b"\x00" * 16
+            + b"x" * 16
+            + b"\x11" * 32
+        )
+        token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        item = {
+            "type": "agent_message",
+            "author": "/root",
+            "recipient": "/root/child",
+            "content": [
+                {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                {"type": "encrypted_content", "encrypted_content": token},
+            ],
+        }
+        chat, _, _ = responses_payload_to_chat_payload(
+            {"model": "opencode-go/deepseek-v4.1-flash", "input": [item]}
+        )
+        rendered = json.dumps(chat)
+        self.assertNotIn(token, rendered)
+        self.assertIn("Encrypted subagent payload unavailable", rendered)
+        self.assertEqual(item["content"][1]["encrypted_content"], token)
+
+    def test_routed_tool_schemas_drop_encrypted_parameter_markers(self) -> None:
+        tools = [
+            {
+                "type": "namespace",
+                "name": "collaboration",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "spawn_agent",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "message": {
+                                    "type": "string",
+                                    "description": "Initial plain-text task for the new agent.",
+                                    "encrypted": True,
+                                }
+                            },
+                            "required": ["message"],
+                        },
+                    }
+                ],
+            }
+        ]
+        chat, _, _ = responses_payload_to_chat_payload(
+            {
+                "model": "opencode-go/deepseek-v4.1-flash",
+                "input": "hi",
+                "tools": tools,
+            }
+        )
+        spawn = next(
+            tool["function"]
+            for tool in chat["tools"]
+            if tool["function"]["name"] == "collaboration__spawn_agent"
+        )
+        self.assertNotIn("encrypted", spawn["parameters"]["properties"]["message"])
+        self.assertTrue(tools[0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"])
+
+    def test_legacy_encrypted_tool_arguments_are_redacted_for_routed_models(self) -> None:
+        raw = (
+            b"\x80"
+            + (1798531141).to_bytes(8, "big")
+            + b"\x00" * 16
+            + b"x" * 16
+            + b"\x11" * 32
+        )
+        token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        args = json.dumps({"target": "/root/child", "message": token})
+        chat, _, _ = responses_payload_to_chat_payload(
+            {
+                "model": "opencode-go/deepseek-v4.1-flash",
+                "input": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "send_message",
+                        "namespace": "collaboration",
+                        "arguments": args,
+                    },
+                    {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                ],
+            }
+        )
+        assistant = next(message for message in chat["messages"] if message["role"] == "assistant")
+        replayed = assistant["tool_calls"][0]["function"]["arguments"]
+        self.assertNotIn(token, replayed)
+        self.assertIn("Encrypted subagent payload unavailable", replayed)
+        self.assertIn('"/root/child"', replayed)
+
+    def test_function_call_output_plaintext_encrypted_part_is_replayed_as_text(self) -> None:
+        chat, _, _ = responses_payload_to_chat_payload(
+            {
+                "model": "deepseek-v4-flash",
+                "input": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "exec_command",
+                        "arguments": "{}",
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": [
+                            {"type": "encrypted_content", "encrypted_content": "tool output"}
+                        ],
+                    },
+                ],
+            }
+        )
+        tool_message = next(message for message in chat["messages"] if message["role"] == "tool")
+        self.assertEqual(tool_message["content"], "tool output")
 
     def test_encrypted_parts_outside_agent_messages_are_not_text(self) -> None:
         opaque = {"type": "encrypted_content", "encrypted_content": "opaque"}

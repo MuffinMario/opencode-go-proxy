@@ -7,6 +7,12 @@ import uuid
 from typing import Any
 
 from .codex_tools import ensure_object_parameters, merge_codex_app_tools
+from .codex_wire import (
+    AGENT_PAYLOAD_UNAVAILABLE,
+    is_opaque_encrypted_content,
+    normalize_encrypted_content_parts,
+    strip_encrypted_schema_markers,
+)
 from .routing import normalize_model_slug, route_target
 
 Json = dict[str, Any]
@@ -354,17 +360,55 @@ def input_item_content(item: Json) -> Any:
     content = item.get("content", "")
     if item.get("type") != "agent_message" or not isinstance(content, list):
         return content
-    # Codex v2 puts the literal message after the "Payload:" header in an
-    # encrypted_content part. Only agent messages use this field as text;
-    # reasoning and compaction data must stay opaque.
-    return [
-        {"type": "input_text", "text": part["encrypted_content"]}
-        if isinstance(part, dict)
-        and part.get("type") == "encrypted_content"
-        and isinstance(part.get("encrypted_content"), str)
-        else part
-        for part in content
-    ]
+    # Codex stores the agent task body in an encrypted_content part. When the
+    # parent ran on a routed provider that field holds plaintext; when it ran
+    # on the native ChatGPT backend it holds an opaque token this provider
+    # cannot decrypt. Promote plaintext, and replace opaque content with an
+    # honest placeholder rather than feeding ciphertext to the model.
+    return normalize_encrypted_content_parts(
+        content,
+        keep_opaque=False,
+        opaque_placeholder=AGENT_PAYLOAD_UNAVAILABLE,
+    )
+
+
+def _redact_opaque_values(value: Any) -> Any:
+    """Replace opaque Fernet tokens inside parsed JSON arguments with text.
+
+    A native ChatGPT model can return encrypted values inside a function's
+    JSON arguments. Routed models cannot decrypt them, so legacy history must
+    not replay the raw tokens into their prompt.
+    """
+    if isinstance(value, str):
+        return AGENT_PAYLOAD_UNAVAILABLE if is_opaque_encrypted_content(value) else value
+    if isinstance(value, list):
+        return [_redact_opaque_values(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_opaque_values(item) for key, item in value.items()}
+    return value
+
+
+def _routed_arguments(arguments: Any) -> Any:
+    if not isinstance(arguments, str) or not arguments:
+        return arguments
+    try:
+        parsed = json.loads(arguments)
+    except (TypeError, ValueError):
+        return arguments
+    redacted = _redact_opaque_values(parsed)
+    if redacted == parsed:
+        return arguments
+    return json.dumps(redacted, separators=(",", ":"), ensure_ascii=False)
+
+
+def _normalized_tool_parameters(parameters: Any) -> Json:
+    """Normalize a tool schema for routed-model requests.
+
+    Codex marks collaboration message parameters with ``"encrypted": true``.
+    Removing that provider-specific annotation keeps routed models emitting
+    readable plaintext for subagent tasking while retaining the JSON Schema.
+    """
+    return ensure_object_parameters(strip_encrypted_schema_markers(parameters))
 
 
 def reasoning_content_from_item(item: Json) -> str:
@@ -451,7 +495,7 @@ def responses_input_to_chat_messages(payload: Json) -> tuple[list[Json], Json]:
                     "type": "function",
                     "function": {
                         "name": flat_name,
-                        "arguments": item.get("arguments", "{}"),
+                        "arguments": _routed_arguments(item.get("arguments", "{}")),
                     },
                 }
             )
@@ -462,11 +506,14 @@ def responses_input_to_chat_messages(payload: Json) -> tuple[list[Json], Json]:
             if pending_assistant_tool_calls:
                 messages.append(pending_assistant_message())
                 pending_assistant_tool_calls = []
+            output = item.get("output", "")
+            if isinstance(output, list):
+                output = normalize_encrypted_content_parts(output, keep_opaque=False)
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": item.get("call_id") or item.get("id") or "",
-                    "content": _content_to_chat_parts(item.get("output", "")),
+                    "content": _content_to_chat_parts(output),
                 }
             )
             stats["function_outputs"] += 1
@@ -541,7 +588,7 @@ def responses_tools_to_chat_tools(tools: Any) -> tuple[list[Json] | None, Json]:
                 }
                 fn = dict(fn)
                 fn["name"] = full_name
-                fn["parameters"] = ensure_object_parameters(fn.get("parameters"))
+                fn["parameters"] = _normalized_tool_parameters(fn.get("parameters"))
                 chat_tools.append({"type": "function", "function": fn})
                 stats["forwarded_tools"] += 1
             continue
@@ -616,7 +663,7 @@ def responses_tools_to_chat_tools(tools: Any) -> tuple[list[Json] | None, Json]:
         function = tool.get("function")
         if isinstance(function, dict):
             function = dict(function)
-            function["parameters"] = ensure_object_parameters(function.get("parameters"))
+            function["parameters"] = _normalized_tool_parameters(function.get("parameters"))
             chat_tools.append({"type": "function", "function": function})
             stats["forwarded_tools"] += 1
             continue
@@ -631,7 +678,7 @@ def responses_tools_to_chat_tools(tools: Any) -> tuple[list[Json] | None, Json]:
                 "function": {
                     "name": name,
                     "description": tool.get("description", ""),
-                    "parameters": ensure_object_parameters(tool.get("parameters")),
+                    "parameters": _normalized_tool_parameters(tool.get("parameters")),
                 },
             }
         )
@@ -657,7 +704,7 @@ def responses_tools_to_function_tools(tools: Any) -> tuple[list[Json] | None, Js
                 "type": "function",
                 "name": function.get("name", ""),
                 "description": function.get("description", ""),
-                "parameters": ensure_object_parameters(function.get("parameters")),
+                "parameters": _normalized_tool_parameters(function.get("parameters")),
             }
         )
     return result or None, stats

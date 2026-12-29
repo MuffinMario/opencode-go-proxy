@@ -160,6 +160,20 @@ def _allow_insecure_native_backend():
     with mock.patch.dict(os.environ, {passthrough.NATIVE_INSECURE_ENV: "1"}):
         yield
 
+
+def _opaque_token(tag: bytes) -> str:
+    """A structurally valid Fernet token (HMAC content is not verified)."""
+    tag = tag.ljust((len(tag) + 15) // 16 * 16, b" ")
+    raw = (
+        b"\x80"
+        + (1798531141).to_bytes(8, "big")
+        + b"\x00" * 16
+        + tag
+        + b"\x11" * 32
+    )
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
 def _meter_events() -> list[dict]:
     with open(usage_events_path()) as handle:
         return [json.loads(line) for line in handle if line.strip()]
@@ -265,6 +279,8 @@ def test_native_dump_is_opt_in_and_redacts_authorization(native_upstream, tmp_pa
 def test_sanitize_input_items_replaces_proxy_summaries_and_strips_ids() -> None:
     summary = "earlier work summary"
     encoded = "kcr1:" + base64.b64encode(summary.encode()).decode()
+    sealed = _opaque_token(b"sealed")
+    native_compaction = _opaque_token(b"native compaction")
     payload = {
         "model": "gpt-5.6-luna",
         "input": [
@@ -273,7 +289,7 @@ def test_sanitize_input_items_replaces_proxy_summaries_and_strips_ids() -> None:
                 "type": "reasoning",
                 "id": "rs_deadbeef",
                 "summary": [],
-                "encrypted_content": "sealed",
+                "encrypted_content": sealed,
             },
             {
                 "type": "function_call",
@@ -285,7 +301,7 @@ def test_sanitize_input_items_replaces_proxy_summaries_and_strips_ids() -> None:
             {"type": "function_call_output", "id": "fco_deadbeef", "call_id": "call_1", "output": "ok"},
             {"type": "item_reference", "id": "ref_keep"},
             {"type": "compaction", "id": "cmp_proxy", "encrypted_content": encoded},
-            {"type": "compaction", "id": "cmp_native", "encrypted_content": "opaque-native"},
+            {"type": "compaction", "id": "cmp_native", "encrypted_content": native_compaction},
             {"type": "context_compaction", "id": "ctx_no_summary"},
         ],
     }
@@ -302,17 +318,196 @@ def test_sanitize_input_items_replaces_proxy_summaries_and_strips_ids() -> None:
     ]
     assert "id" not in items[0]
     assert "id" not in items[1]
-    assert items[1]["encrypted_content"] == "sealed"
+    assert items[1]["encrypted_content"] == sealed
     assert items[2]["call_id"] == "call_1"
     assert items[3]["call_id"] == "call_1"
     assert items[4]["id"] == "ref_keep"
     assert items[5]["role"] == "user"
     assert summary in items[5]["content"][0]["text"]
-    assert items[6]["encrypted_content"] == "opaque-native"
+    assert items[6]["encrypted_content"] == native_compaction
     assert "id" not in items[6]
     # The caller's payload is not mutated.
     assert payload["input"][0]["id"] == "msg_deadbeef"
     assert payload["input"][5]["encrypted_content"] == encoded
+
+
+def test_sanitize_input_items_promotes_plaintext_encrypted_parts_for_native() -> None:
+    payload = {
+        "model": "gpt-5.6-luna",
+        "input": [
+            {
+                "type": "agent_message",
+                "id": "amsg_test",
+                "content": [
+                    {"type": "input_text", "text": "Message Header\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "Inspect the parser."},
+                ],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "id": "msg_plain",
+                "content": [],
+                "encrypted_content": "Plain message body",
+            },
+            {
+                "type": "function_call_output",
+                "id": "fco_test",
+                "call_id": "call_1",
+                "output": [
+                    {"type": "encrypted_content", "encrypted_content": "tool result"},
+                    {"type": "encrypted_content", "encrypted_content": _opaque_token(b"opaque")},
+                ],
+            },
+        ],
+    }
+    sanitized = passthrough._sanitize_input_items(payload)
+    items = sanitized["input"]
+    assert items[0]["content"][1] == {"type": "input_text", "text": "Inspect the parser."}
+    assert items[1]["content"] == [{"type": "input_text", "text": "Plain message body"}]
+    assert items[2]["output"][0] == {"type": "input_text", "text": "tool result"}
+    assert "id" not in items[0]
+    assert "id" not in items[1]
+    assert "id" not in items[2]
+    assert "Inspect the parser." in json.dumps(sanitized)
+    # Both plaintext values were promoted; only the genuine token stays encrypted.
+    serialized = json.dumps(sanitized)
+    assert "Plain message body" in serialized
+    assert "tool result" in serialized
+    assert items[2]["output"][1]["type"] == "encrypted_content"
+    assert payload["input"][0]["content"][1]["type"] == "encrypted_content"
+
+
+def test_sanitize_native_payload_preserves_encrypted_tool_parameter_markers() -> None:
+    payload = {
+        "model": "gpt-5.6-luna",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "collaboration",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "spawn_agent",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "message": {"type": "string", "encrypted": True}
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "id": "at_test",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "followup_task",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "message": {"type": "string", "encrypted": True}
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    sanitized = passthrough._sanitize_native_payload(payload)
+    assert (
+        sanitized["tools"][0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"]
+        is True
+    )
+    assert (
+        sanitized["input"][0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"]
+        is True
+    )
+    assert "id" not in sanitized["input"][0]
+    # The caller's request is never mutated.
+    assert (
+        payload["tools"][0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"]
+        is True
+    )
+    assert (
+        payload["input"][0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"]
+        is True
+    )
+
+
+def test_relay_native_preserves_tool_schemas_and_normalizes_encrypted_parts_before_post() -> None:
+    captured = {}
+
+    class FakeResponse:
+        status = 200
+        headers = {"content-type": "application/json"}
+
+        def read(self) -> bytes:
+            return b'{"id":"resp_ok","status":"completed","output":[]}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return FakeResponse()
+
+    payload = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {
+                "type": "agent_message",
+                "id": "amsg_test",
+                "content": [
+                    {"type": "input_text", "text": "Message Header\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "Inspect the parser."},
+                ],
+            }
+        ],
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "collaboration",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "spawn_agent",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "message": {"type": "string", "encrypted": True}
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    handler = _FakeHandler({"authorization": "Bearer t", "content-type": "application/json"})
+    with (
+        mock.patch.dict(os.environ, {passthrough.NATIVE_BASE_URL_ENV: "https://native.example"}),
+        mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+    ):
+        relay_native_request(handler, payload, make_config(), "req-prep")
+
+    assert captured["url"] == "https://native.example/responses"
+    body = captured["body"]
+    assert (
+        body["tools"][0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"]
+        is True
+    )
+    assert body["input"][0]["content"][1] == {"type": "input_text", "text": "Inspect the parser."}
+    assert "id" not in body["input"][0]
+    assert handler.status == 200
 
 
 def test_proxy_strips_foreign_item_ids_before_native_relay(native_upstream) -> None:

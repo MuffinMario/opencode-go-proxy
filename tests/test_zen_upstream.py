@@ -309,6 +309,32 @@ class TestChatFamily:
 
 
 class TestResponsesFamily:
+    def test_verbatim_responses_strips_encrypted_tool_markers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _fake_key(monkeypatch)
+        tools = [
+            {
+                "type": "namespace",
+                "name": "collaboration",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "spawn_agent",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"message": {"type": "string", "encrypted": True}},
+                        },
+                    }
+                ],
+            }
+        ]
+        payload = zen_payload(model="zen/gpt-5.6", stream=False, tools=tools)
+        _, body, _ = zen_upstream._build_zen_request(
+            payload, "openai_responses", "gpt-5.6", "test-key-zen",
+            stream=False, session_model="zen/gpt-5.6",
+        )
+        assert "encrypted" not in json.dumps(body)
+        assert tools[0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"] is True
+
     def test_verbatim_stream_relay(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _fake_key(monkeypatch)
         lines = [

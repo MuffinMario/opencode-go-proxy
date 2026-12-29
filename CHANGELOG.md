@@ -4,9 +4,15 @@
 
 ### Fixed
 
-- Preserve Codex v2 subagent assignments, follow-ups, and replies in translated
-  requests and local compaction. The proxy previously sent only the `Payload:`
-  header when Codex supplied the message body in a separate `encrypted_content` part.
+- Preserve Codex v2 subagent assignments, follow-ups, and replies across routed
+  and native models. Routed requests strip Codex's non-standard `encrypted: true`
+  tool-parameter marker so routed models emit readable plaintext task text,
+  while native passthrough preserves the marker so reserved collaboration
+  functions match the ChatGPT backend's configured schemas. Plaintext
+  `encrypted_content` parts are promoted to ordinary text for native hydration
+  (preventing `invalid_encrypted_content`), while genuine backend ciphertext
+  stays opaque and is never replayed as plaintext to a provider that cannot
+  decrypt it.
 - Native passthrough forwards the client's Codex identity headers
   (`version`, `ChatGPT-Account-ID`, `OpenAI-Beta`, `originator`,
   `session-id`/`thread-id`, and the `session_id`/`conversation_id` aliases).

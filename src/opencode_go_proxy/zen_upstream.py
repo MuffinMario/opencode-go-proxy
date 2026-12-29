@@ -32,6 +32,7 @@ from collections.abc import Mapping
 from http import HTTPStatus
 from typing import Any
 
+from .codex_wire import strip_tool_encryption_markers
 from .config import ProxyConfig
 from .errors import ProxyError
 from .meter import (
@@ -234,6 +235,8 @@ def _build_family_request(
     if family == "openai_responses":
         working = dict(payload)
         working["model"] = bare_id
+        if "tools" in working:
+            working["tools"] = strip_tool_encryption_markers(working.get("tools"))
         if function_tools_only and "tools" in working:
             tools, _stats = responses_tools_to_function_tools(working.get("tools"))
             if tools is None:
