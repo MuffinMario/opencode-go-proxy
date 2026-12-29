@@ -288,9 +288,10 @@ class ResponsesProxyHandler(BaseHTTPRequestHandler):
             # v2: a responses request whose input ends in a compaction trigger
             # item). Native models fall through to the ChatGPT backend relay,
             # which handles compaction itself.
-            if path in COMPACT_PATHS or (
+            compact_turn = path in COMPACT_PATHS or (
                 path in RESPONSES_PATHS and has_compaction_trigger(payload)
-            ) and route_target(model) != "native":
+            )
+            if compact_turn and route_target(model) != "native":
                 handle_compaction(self, payload, config, request_id, path=path)
                 return
             if path in MESSAGES_PATHS:
@@ -307,7 +308,7 @@ class ResponsesProxyHandler(BaseHTTPRequestHandler):
                 # Native models relay whole to the ChatGPT backend: the body,
                 # the client's own auth, and the stream are forwarded verbatim
                 # and never touch the OpenCode Go key or alias logic.
-                relay_native_request(self, payload, config, request_id)
+                relay_native_request(self, payload, config, request_id, path=path)
             elif path in RESPONSES_PATHS and route_target(model) == "zen":
                 # Zen models translate per wire family inside the zen client;
                 # they must never reach the opencode-go translation path.

@@ -6,7 +6,7 @@ import time
 import uuid
 from typing import Any
 
-from .codex_tools import merge_codex_app_tools
+from .codex_tools import ensure_object_parameters, merge_codex_app_tools
 from .routing import normalize_model_slug, route_target
 
 Json = dict[str, Any]
@@ -349,6 +349,24 @@ def flatten_content(content: Any) -> str:
     return str(content)
 
 
+def input_item_content(item: Json) -> Any:
+    """Normalize Codex collaboration payloads before chat or transcript conversion."""
+    content = item.get("content", "")
+    if item.get("type") != "agent_message" or not isinstance(content, list):
+        return content
+    # Codex v2 puts the literal message after the "Payload:" header in an
+    # encrypted_content part. Only agent messages use this field as text;
+    # reasoning and compaction data must stay opaque.
+    return [
+        {"type": "input_text", "text": part["encrypted_content"]}
+        if isinstance(part, dict)
+        and part.get("type") == "encrypted_content"
+        and isinstance(part.get("encrypted_content"), str)
+        else part
+        for part in content
+    ]
+
+
 def reasoning_content_from_item(item: Json) -> str:
     content = flatten_content(item.get("content", ""))
     if content:
@@ -459,7 +477,7 @@ def responses_input_to_chat_messages(payload: Json) -> tuple[list[Json], Json]:
             role = "system"
         if role not in {"system", "user", "assistant", "tool"}:
             role = "user"
-        message: Json = {"role": role, "content": _content_to_chat_parts(item.get("content", ""))}
+        message: Json = {"role": role, "content": _content_to_chat_parts(input_item_content(item))}
         if role == "assistant" and pending_assistant_tool_calls:
             content = message["content"]
             if isinstance(content, str) and content:
@@ -523,6 +541,7 @@ def responses_tools_to_chat_tools(tools: Any) -> tuple[list[Json] | None, Json]:
                 }
                 fn = dict(fn)
                 fn["name"] = full_name
+                fn["parameters"] = ensure_object_parameters(fn.get("parameters"))
                 chat_tools.append({"type": "function", "function": fn})
                 stats["forwarded_tools"] += 1
             continue
@@ -596,6 +615,8 @@ def responses_tools_to_chat_tools(tools: Any) -> tuple[list[Json] | None, Json]:
 
         function = tool.get("function")
         if isinstance(function, dict):
+            function = dict(function)
+            function["parameters"] = ensure_object_parameters(function.get("parameters"))
             chat_tools.append({"type": "function", "function": function})
             stats["forwarded_tools"] += 1
             continue
@@ -610,7 +631,7 @@ def responses_tools_to_chat_tools(tools: Any) -> tuple[list[Json] | None, Json]:
                 "function": {
                     "name": name,
                     "description": tool.get("description", ""),
-                    "parameters": tool.get("parameters", {"type": "object", "properties": {}}),
+                    "parameters": ensure_object_parameters(tool.get("parameters")),
                 },
             }
         )
@@ -636,8 +657,7 @@ def responses_tools_to_function_tools(tools: Any) -> tuple[list[Json] | None, Js
                 "type": "function",
                 "name": function.get("name", ""),
                 "description": function.get("description", ""),
-                "parameters": function.get("parameters")
-                or {"type": "object", "properties": {}},
+                "parameters": ensure_object_parameters(function.get("parameters")),
             }
         )
     return result or None, stats

@@ -54,11 +54,46 @@ def state_tools_path() -> str:
     return os.path.join(state_dir(), STATE_TOOLS_NAME)
 
 
+def ensure_object_parameters(parameters: Any) -> Json:
+    """Return a tool parameters schema whose root is ``type: "object"``.
+
+    Chat/responses upstreams reject function schemas whose root has no type
+    (``got 'type: null'``) even when a root ``oneOf``/``$defs`` already restricts
+    values to objects — which is the shape of the Codex app's
+    ``codex_app__automation_update`` schema. Adding the root ``type`` keyword
+    preserves the original schema's meaning while satisfying that check.
+    """
+    if not isinstance(parameters, dict) or not parameters:
+        return {"type": "object", "properties": {}}
+    schema_type = parameters.get("type")
+    if schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type):
+        return parameters
+    if schema_type is None or schema_type == "null":
+        normalized = dict(parameters)
+        normalized["type"] = "object"
+        return normalized
+    return parameters
+
+
 def _normalize_tool(flat_name: str, description: Any, parameters: Any) -> Json:
     """One codex_app function entry -> the chat function shape the proxy emits."""
     desc = description if isinstance(description, str) else ""
-    params = parameters if isinstance(parameters, dict) else {"type": "object", "properties": {}}
+    params = ensure_object_parameters(parameters)
     return {"type": "function", "function": {"name": flat_name, "description": desc, "parameters": params}}
+
+
+def _normalize_snapshot_entry(tool: Any) -> Any:
+    """Normalize a stored chat-function snapshot entry's parameters schema."""
+    if not isinstance(tool, dict):
+        return tool
+    function = tool.get("function")
+    if not isinstance(function, dict):
+        return tool
+    parameters = function.get("parameters")
+    normalized = ensure_object_parameters(parameters)
+    if normalized is parameters:
+        return tool
+    return {**tool, "function": {**function, "parameters": normalized}}
 
 
 def _collect_codex_app_tools(node: Any, collected: dict[str, Json]) -> None:
@@ -236,7 +271,7 @@ def load_snapshot_tools() -> list[Json]:
         try:
             with open(path, encoding="utf-8") as fh:
                 snapshot = json.load(fh)
-            tools = [t for t in snapshot.get("tools", []) if isinstance(t, dict)]
+            tools = [_normalize_snapshot_entry(t) for t in snapshot.get("tools", []) if isinstance(t, dict)]
         except (OSError, ValueError, TypeError):
             tools = []
         captured_with = snapshot.get("captured_with") if isinstance(snapshot, dict) else None
@@ -255,7 +290,7 @@ def load_snapshot_tools() -> list[Json]:
         try:
             with open(_REPO_CONTRIB_PATH, encoding="utf-8") as fh:
                 snapshot = json.load(fh)
-            return [t for t in snapshot.get("tools", []) if isinstance(t, dict)]
+            return [_normalize_snapshot_entry(t) for t in snapshot.get("tools", []) if isinstance(t, dict)]
         except (OSError, ValueError, TypeError):
             return []
     return []

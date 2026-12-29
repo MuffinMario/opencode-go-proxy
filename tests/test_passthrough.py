@@ -1,5 +1,6 @@
 """Native passthrough: verbatim relay with the client's own auth."""
 
+import base64
 import email.message
 import io
 import json
@@ -50,6 +51,18 @@ class _FakeChatGpt(BaseHTTPRequestHandler):
         if type(self).mode == "sse":
             payload = (
                 b'data: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            self._emit(200, "text/event-stream", payload)
+            return
+        if type(self).mode == "sse-compaction":
+            # The v2 remote-compaction turn: the backend answers with exactly
+            # one compaction output item and a completed response.
+            payload = (
+                b'data: {"type":"response.output_item.done","output_index":0,'
+                b'"item":{"type":"compaction","encrypted_content":"kcr1:c3VtbWFyeQ=="}}\n\n'
+                b'data: {"type":"response.completed","response":{"id":"resp_compact",'
+                b'"object":"response","status":"completed","output":[]}}\n\n'
                 b"data: [DONE]\n\n"
             )
             self._emit(200, "text/event-stream", payload)
@@ -170,7 +183,7 @@ def test_relays_non_stream_with_client_auth(native_upstream) -> None:
         relay_native_request(handler, payload, make_config(), "req-native")
 
     captured = _FakeChatGpt.captured[0]
-    assert captured["path"] == "/v1/responses"
+    assert captured["path"] == "/responses"
     assert captured["headers"]["authorization"] == "Bearer client-chatgpt-token"
     assert captured["headers"]["x-test-forward"] == "yes"
     assert captured["headers"]["content-type"] == "application/json"
@@ -182,6 +195,178 @@ def test_relays_non_stream_with_client_auth(native_upstream) -> None:
     assert handler.status == 200
     assert handler.response_headers["content-type"] == "application/json"
     assert json.loads(handler.wfile.getvalue())["model"] == "gpt-5.6-luna"
+
+
+def test_codex_identity_headers_forwarded(native_upstream) -> None:
+    """The identity headers real Codex sends must survive the hop.
+
+    Captured from codex-cli 0.172.0: `version`, `chatgpt-account-id`,
+    `originator`, hyphenated `session-id`/`thread-id` (older clients use the
+    underscore aliases). `/backend-api/codex` masks a missing account or
+    originator header as a 404, so dropping any of them breaks native turns.
+    """
+    identity = {
+        "version": "0.172.0",
+        "chatgpt-account-id": "acct-123",
+        "openai-beta": "responses=experimental",
+        "originator": "codex_exec",
+        "session-id": "0192aaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "thread-id": "0192aaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "session_id": "0192aaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "conversation_id": "0192aaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    }
+    handler = _FakeHandler(
+        {"authorization": "Bearer client-token", "content-type": "application/json", **identity}
+    )
+    with mock.patch.dict(os.environ, {passthrough.NATIVE_BASE_URL_ENV: native_upstream}):
+        relay_native_request(
+            handler, {"model": "gpt-5.6-luna", "input": "hi"}, make_config(), "req-identity"
+        )
+    captured = _FakeChatGpt.captured[0]
+    for name, value in identity.items():
+        assert captured["headers"][name] == value, name
+
+
+def test_responses_path_is_overridable(native_upstream) -> None:
+    handler = _FakeHandler({"authorization": "Bearer t", "content-type": "application/json"})
+    with mock.patch.dict(
+        os.environ,
+        {
+            passthrough.NATIVE_BASE_URL_ENV: native_upstream,
+            passthrough.NATIVE_RESPONSES_PATH_ENV: "v1/responses",
+        },
+    ):
+        relay_native_request(
+            handler, {"model": "gpt-5.6-luna", "input": "hi"}, make_config(), "req-path"
+        )
+    assert _FakeChatGpt.captured[0]["path"] == "/v1/responses"
+
+
+def test_native_dump_is_opt_in_and_redacts_authorization(native_upstream, tmp_path) -> None:
+    handler = _FakeHandler(
+        {"authorization": "Bearer secret-token", "content-type": "application/json"}
+    )
+    payload = {"model": "gpt-5.6-luna", "input": "hi"}
+    with mock.patch.dict(
+        os.environ,
+        {
+            passthrough.NATIVE_BASE_URL_ENV: native_upstream,
+            passthrough.NATIVE_DUMP_DIR_ENV: str(tmp_path),
+        },
+    ):
+        relay_native_request(handler, payload, make_config(), "req-dump")
+    dumped = json.loads((tmp_path / "req-dump.json").read_text())
+    assert dumped["url"].endswith("/responses")
+    assert dumped["path"] is None
+    assert dumped["headers"]["authorization"] == "***"
+    assert dumped["body"] == payload
+
+
+def test_sanitize_input_items_replaces_proxy_summaries_and_strips_ids() -> None:
+    summary = "earlier work summary"
+    encoded = "kcr1:" + base64.b64encode(summary.encode()).decode()
+    payload = {
+        "model": "gpt-5.6-luna",
+        "input": [
+            {"type": "message", "role": "user", "id": "msg_deadbeef", "content": []},
+            {
+                "type": "reasoning",
+                "id": "rs_deadbeef",
+                "summary": [],
+                "encrypted_content": "sealed",
+            },
+            {
+                "type": "function_call",
+                "id": "fc_deadbeef",
+                "call_id": "call_1",
+                "name": "shell",
+                "arguments": "{}",
+            },
+            {"type": "function_call_output", "id": "fco_deadbeef", "call_id": "call_1", "output": "ok"},
+            {"type": "item_reference", "id": "ref_keep"},
+            {"type": "compaction", "id": "cmp_proxy", "encrypted_content": encoded},
+            {"type": "compaction", "id": "cmp_native", "encrypted_content": "opaque-native"},
+            {"type": "context_compaction", "id": "ctx_no_summary"},
+        ],
+    }
+    sanitized = passthrough._sanitize_input_items(payload)
+    items = sanitized["input"]
+    assert [item["type"] for item in items] == [
+        "message",
+        "reasoning",
+        "function_call",
+        "function_call_output",
+        "item_reference",
+        "message",
+        "compaction",
+    ]
+    assert "id" not in items[0]
+    assert "id" not in items[1]
+    assert items[1]["encrypted_content"] == "sealed"
+    assert items[2]["call_id"] == "call_1"
+    assert items[3]["call_id"] == "call_1"
+    assert items[4]["id"] == "ref_keep"
+    assert items[5]["role"] == "user"
+    assert summary in items[5]["content"][0]["text"]
+    assert items[6]["encrypted_content"] == "opaque-native"
+    assert "id" not in items[6]
+    # The caller's payload is not mutated.
+    assert payload["input"][0]["id"] == "msg_deadbeef"
+    assert payload["input"][5]["encrypted_content"] == encoded
+
+
+def test_proxy_strips_foreign_item_ids_before_native_relay(native_upstream) -> None:
+    """Go-translated history ids must not reach the stateless native backend.
+
+    The backend answers 404 ("Item with id ... not found ... store is false")
+    when an input item carries an id it did not issue.
+    """
+    _seed_native_capture()
+    port, httpd = _proxy_server()
+    payload = {
+        "model": "gpt-5.6-luna",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "id": "msg_0123456789abcdef0123456789abcdef",
+                "content": [{"type": "input_text", "text": "hi"}],
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_0123456789abcdef0123456789abcdef",
+                "summary": [{"type": "summary_text", "text": "thought"}],
+            },
+            {
+                "type": "compaction",
+                "id": "cmp_0123456789abcdef",
+                "encrypted_content": "kcr1:" + base64.b64encode(b"go summary").decode(),
+            },
+        ],
+        "stream": False,
+    }
+    try:
+        with mock.patch.dict(os.environ, {passthrough.NATIVE_BASE_URL_ENV: native_upstream}):
+            conn = HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request(
+                "POST",
+                "/v1/responses",
+                json.dumps(payload).encode(),
+                {"content-type": "application/json", "authorization": "Bearer client-token"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert resp.status == 200
+    relayed = json.loads(_FakeChatGpt.captured[0]["body"])
+    assert [item["type"] for item in relayed["input"]] == ["message", "reasoning", "message"]
+    assert all("id" not in item for item in relayed["input"])
+    assert relayed["input"][1]["summary"] == [{"type": "summary_text", "text": "thought"}]
+    assert "go summary" in relayed["input"][2]["content"][0]["text"]
+    assert "kcr1:" not in json.dumps(relayed)
 
 
 def test_never_attaches_opencode_go_key(native_upstream) -> None:
@@ -354,7 +539,7 @@ def test_proxy_dispatches_native_model_to_passthrough(native_upstream) -> None:
     assert resp.status == 200
     assert json.loads(raw)["model"] == "gpt-5.6-luna"
     captured = _FakeChatGpt.captured[0]
-    assert captured["path"] == "/v1/responses"
+    assert captured["path"] == "/responses"
     assert "sk-should-not-be-forwarded" not in json.dumps(captured["headers"])
 
 
@@ -382,6 +567,93 @@ def test_proxy_dispatches_native_stream_to_passthrough(native_upstream) -> None:
     assert b'data: {"type":"response.output_text.delta"' in raw
     events = _meter_events()
     assert events[-1]["provider"] == "native"
+
+
+def test_proxy_relays_native_v2_compaction_turn(native_upstream) -> None:
+    """A v2 compaction turn must reach the native backend and stream back.
+
+    Codex marks the turn with a trailing compaction_trigger item; the proxy
+    must not summarize it locally (that would use the OpenCode key) and must
+    relay the single compaction item the app expects.
+    """
+    _seed_native_capture()
+    _FakeChatGpt.mode = "sse-compaction"
+    port, httpd = _proxy_server()
+    payload = {
+        "model": "gpt-5.6-luna",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "compaction_trigger"},
+        ],
+        "stream": True,
+    }
+    headers = {
+        "content-type": "application/json",
+        "authorization": "Bearer client-token",
+        "chatgpt-account-id": "acct-123",
+        "originator": "codex_exec",
+        "version": "0.172.0",
+        "session-id": "sess-1",
+        "thread-id": "thread-1",
+        "x-codex-beta-features": "remote_compaction_v2",
+    }
+    try:
+        with mock.patch.dict(
+            os.environ,
+            {
+                passthrough.NATIVE_BASE_URL_ENV: native_upstream,
+                "OPENCODE_GO_API_KEY": "sk-must-not-be-used",
+            },
+        ):
+            conn = HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("POST", "/v1/responses", json.dumps(payload).encode(), headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert resp.status == 200
+    assert b'"type":"compaction"' in raw
+    assert b'"type":"response.completed"' in raw
+    captured = _FakeChatGpt.captured[0]
+    assert captured["path"] == "/responses"
+    assert json.loads(captured["body"]) == payload
+    assert captured["headers"]["chatgpt-account-id"] == "acct-123"
+    assert captured["headers"]["originator"] == "codex_exec"
+    assert captured["headers"]["session-id"] == "sess-1"
+    assert captured["headers"]["x-codex-beta-features"] == "remote_compaction_v2"
+    assert "sk-must-not-be-used" not in json.dumps(captured["headers"])
+
+
+def test_proxy_relays_native_v1_compact_path(native_upstream) -> None:
+    """Native /responses/compact keeps its suffix and is never summarized locally."""
+    _seed_native_capture()
+    port, httpd = _proxy_server()
+    payload = {"model": "gpt-5.6-luna", "input": "hi", "stream": False}
+    try:
+        with mock.patch.dict(os.environ, {passthrough.NATIVE_BASE_URL_ENV: native_upstream}):
+            conn = HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request(
+                "POST",
+                "/v1/responses/compact",
+                json.dumps(payload).encode(),
+                {"content-type": "application/json", "authorization": "Bearer client-token"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert resp.status == 200
+    captured = _FakeChatGpt.captured[0]
+    assert captured["path"] == "/responses/compact"
+    assert json.loads(captured["body"]) == payload
+    # The relayed envelope is the backend's own response, not a synthesized
+    # kcr1: compaction item from the local summarizer.
+    assert json.loads(raw)["model"] == "gpt-5.6-luna"
+    assert "kcr1:" not in raw.decode("utf-8")
 
 
 def test_proxy_opencode_go_model_still_translates(native_upstream) -> None:

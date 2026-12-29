@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Fixed
+
+- Preserve Codex v2 subagent assignments, follow-ups, and replies in translated
+  requests and local compaction. The proxy previously sent only the `Payload:`
+  header when Codex supplied the message body in a separate `encrypted_content` part.
+- Native passthrough forwards the client's Codex identity headers
+  (`version`, `ChatGPT-Account-ID`, `OpenAI-Beta`, `originator`,
+  `session-id`/`thread-id`, and the `session_id`/`conversation_id` aliases).
+  Dropping them made `/backend-api/codex` answer `404` (which surfaced as a
+  fatal remote-compaction error after switching models).
+- Native requests post to `{base}/responses`; Codex appends `/responses` to
+  its already-versioned base URL, so the old hardcoded `/v1/responses`
+  produced `…/codex/v1/responses`. Override with
+  `OPENCODE_GO_PROXY_NATIVE_RESPONSES_PATH`.
+- Native compaction turns (v2 `compaction_trigger` inputs and v1
+  `/responses/compact`) relay whole to the backend and keep the `/compact`
+  suffix; they are no longer summarized locally with the OpenCode key.
+- Native relay strips input item ids before forwarding. The backend runs with
+  `store: false` and answers `404` ("Item with id … not found") for ids it did
+  not issue, so reasoning/message ids synthesized by the OpenCode Go
+  translation broke the next native turn, including remote compaction.
+- Local v2 compaction now emits a `compaction` output item. Codex's v2
+  collector counts only that wire type; the previous `context_compaction`
+  item failed with "expected exactly one compaction output item, got 0 from 1".
+- Native relay converts `kcr1:` compaction items from Go/Zen history into a
+  plain summary message instead of forwarding encrypted content the native
+  backend cannot verify (`400`).
+
+### Added
+
+- `OPENCODE_GO_PROXY_NATIVE_DUMP_DIR` (opt-in) writes every forwarded native
+  request with Authorization redacted; `native.upstream_error` now traces the
+  upstream error body for failed native turns.
+
 ### Security
 
 - Validate the actual client address and require a separate caller token for

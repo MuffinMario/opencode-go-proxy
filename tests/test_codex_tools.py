@@ -22,6 +22,7 @@ from opencode_go_proxy.protocol import (
     inject_session_model,
     responses_payload_to_chat_payload,
     responses_tools_to_chat_tools,
+    responses_tools_to_function_tools,
 )
 
 SESSION_MODEL = "opencode-go/deepseek-v4-flash"
@@ -61,6 +62,27 @@ FAKE_PROMPT_INPUT = {
     ]
 }
 
+TYPELESS_PROMPT_INPUT = {
+    "tools": [
+        {
+            "type": "namespace",
+            "name": "codex_app",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "automation_update",
+                    "description": "Update an automation.",
+                    "inputSchema": {
+                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                        "oneOf": [{"type": "object", "properties": {"mode": {"type": "string"}}}],
+                        "$defs": {},
+                    },
+                }
+            ],
+        }
+    ]
+}
+
 FAKE_BIN = f"""#!/usr/bin/env python3
 import json
 import os
@@ -72,6 +94,8 @@ if sys.argv[1] == "--version":
     raise SystemExit(0)
 if mode == "messages":
     print(json.dumps([{{"type": "message", "role": "user", "content": []}}]))
+elif mode == "typeless":
+    print(json.dumps({json.dumps(TYPELESS_PROMPT_INPUT)}))
 elif mode == "invalid":
     print("not json")
 else:
@@ -208,6 +232,22 @@ class TestCapture:
         assert tools is None
         assert not os.path.exists(state_tools_path())
 
+    def test_capture_normalizes_typeless_root_schema(self, fake_codex_bin) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"OPENCODE_GO_PROXY_CODEX_BIN": fake_codex_bin, "FAKE_PROMPT_INPUT_MODE": "typeless"},
+        ):
+            tools = capture_codex_app_tools()
+        assert tools is not None
+        params = tools[0]["function"]["parameters"]
+        assert params["type"] == "object"
+        assert "oneOf" in params
+        with open(state_tools_path(), encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        saved = snapshot["tools"][0]["function"]["parameters"]
+        assert saved["type"] == "object"
+        assert "oneOf" in saved
+
     def test_capture_invalid_output_returns_none(self, fake_codex_bin) -> None:
         with mock.patch.dict(
             os.environ,
@@ -283,6 +323,39 @@ class TestSnapshotLoad:
             assert function["name"].startswith("codex_app__")
             assert isinstance(function["description"], str)
             assert "parameters" in function
+            assert function["parameters"].get("type") == "object"
+
+    def test_state_snapshot_typeless_root_schema_is_normalized(self) -> None:
+        path = state_tools_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "captured_at": "2026-08-13T00:00:00Z",
+                    "captured_with": "codex-cli 0.179.0",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "codex_app__automation_update",
+                                "description": "Update an automation.",
+                                "parameters": {
+                                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                                    "oneOf": [{"type": "object", "properties": {"mode": {"type": "string"}}}],
+                                    "$defs": {},
+                                },
+                            },
+                        }
+                    ],
+                },
+                fh,
+            )
+        codex_tools._snapshot_cache = None
+        with mock.patch.object(codex_tools, "_resolve_codex_bin", return_value=None):
+            tools = load_snapshot_tools()
+        params = tools[0]["function"]["parameters"]
+        assert params["type"] == "object"
+        assert params["oneOf"] == [{"type": "object", "properties": {"mode": {"type": "string"}}}]
 
 
 class TestMerge:
@@ -343,6 +416,54 @@ class TestMerge:
         assert "exec_command" in names
         assert "codex_app__create_thread" in names
         assert stats["dropped_tools"] == 0
+
+
+class TestParameterSchemaNormalization:
+    def test_function_tool_missing_root_type_gets_object(self) -> None:
+        schema = {"oneOf": [{"type": "object", "properties": {"id": {"type": "string"}}}]}
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "codex_app__automation_update",
+                    "description": "Update.",
+                    "parameters": schema,
+                },
+            }
+        ]
+        chat_tools, stats = responses_tools_to_chat_tools(tools)
+        assert stats["dropped_tools"] == 0
+        fn = next(
+            t["function"] for t in chat_tools if t["function"]["name"] == "codex_app__automation_update"
+        )
+        assert fn["parameters"]["type"] == "object"
+        assert fn["parameters"]["oneOf"] == schema["oneOf"]
+        assert "type" not in schema  # input schema not mutated
+
+        function_tools, _ = responses_tools_to_function_tools(tools)
+        target = next(t for t in function_tools if t["name"] == "codex_app__automation_update")
+        assert target["parameters"]["type"] == "object"
+
+    def test_namespace_tool_missing_root_type_gets_object(self) -> None:
+        tools = [
+            {
+                "type": "namespace",
+                "name": "codex_app",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "automation_update",
+                        "description": "Update.",
+                        "parameters": {"oneOf": [{"type": "object", "properties": {}}]},
+                    }
+                ],
+            }
+        ]
+        chat_tools, _ = responses_tools_to_chat_tools(tools)
+        fn = next(
+            t["function"] for t in chat_tools if t["function"]["name"] == "codex_app__automation_update"
+        )
+        assert fn["parameters"]["type"] == "object"
 
 
 class TestSpawnModelInheritance:

@@ -9,8 +9,11 @@ the proxy serves. Two wire families exist:
   ``{"type": "compaction", "encrypted_content": ...}`` output item.
 - v2: a normal ``/responses`` POST whose input ends in a compaction trigger
   item (``compaction_trigger`` or ``context_compaction``). The app streams the
-  turn and expects exactly one ``context_compaction`` output item followed by
-  ``response.completed``.
+  turn and expects exactly one ``compaction`` output item followed by
+  ``response.completed``; it maps that wire item to its ContextCompaction turn
+  item. (``context_compaction`` is the app's history/turn-item type, not the
+  wire output type: codex's v2 collector counts only response items whose
+  ``type`` is ``compaction``.)
 
 Both families summarize the conversation with one non-streaming chat
 completion against the upstream the session's model routes to (opencode-go
@@ -39,6 +42,7 @@ from .opencode_session import opencode_session_headers
 from .protocol import (
     DEFAULT_MODEL,
     flatten_content,
+    input_item_content,
     new_response_id,
     output_text_from_items,
 )
@@ -139,7 +143,7 @@ def render_transcript(input_value: Any, budget: int = TRANSCRIPT_BUDGET) -> str:
     for item in items:
         if isinstance(item, dict) and item.get("type") in V2_TRIGGER_TYPES:
             continue
-        text = flatten_content(item.get("content") if isinstance(item, dict) else item)
+        text = flatten_content(input_item_content(item) if isinstance(item, dict) else item)
         if text:
             parts.append(text)
     transcript = "\n\n".join(parts)
@@ -343,7 +347,10 @@ def handle_compaction(
         raise
     encoded = encode_summary(summary)
     item: Json = {
-        "type": "context_compaction" if v2 else "compaction",
+        # Both wire families deliver a ``compaction`` output item. Codex's v2
+        # collector counts exactly one of these; ``context_compaction`` is the
+        # app's internal turn item and is rejected upstream in input history.
+        "type": "compaction",
         "id": f"cmp_{uuid.uuid4().hex}",
         "encrypted_content": encoded,
     }

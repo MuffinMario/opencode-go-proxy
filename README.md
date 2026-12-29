@@ -658,6 +658,22 @@ through their translation paths. Unknown IDs are rejected. Run
 Only set the native base URL override to an endpoint you trust with the
 client's native Codex authorization.
 
+The relay posts to `{base}/responses` (Codex appends `/responses` to its
+already-versioned base URL), overridable with
+`OPENCODE_GO_PROXY_NATIVE_RESPONSES_PATH`. The client's Codex identity headers
+(`Authorization`, `ChatGPT-Account-ID`, `OpenAI-Beta`, `originator`,
+`version`, `session-id`, `thread-id`, plus the `session_id`/
+`conversation_id` aliases) are forwarded unchanged: the ChatGPT Codex
+backend answers `404` when they are missing, masking what is really an auth
+failure. Native compaction turns relay whole as well — v2 trigger inputs and
+v1 `/responses/compact` keep their path and are never summarized with the
+OpenCode key. Input item ids are stripped before the relay: the stateless
+backend answers `404` for ids it did not issue (for example reasoning ids
+synthesized by the OpenCode Go translation). Compaction summaries this proxy
+wrote (`kcr1:` items from Go/Zen history) are converted to a plain summary
+message, since the native backend cannot decrypt them. Local v2 compaction
+emits a `compaction` output item — the wire type Codex's collector counts.
+
 ### Local model overlay
 
 Custom models are layered on top of the merged catalog at runtime, never by editing

@@ -23,10 +23,12 @@ support bundle.
 
 Native OpenAI requests are a separate path. If a requested model is in the
 captured native Codex catalog, the proxy relays the client's existing
-authorization to the configured native HTTPS endpoint. It does not store that
-authorization, convert it into an OpenCode credential, or send the OpenCode
-key to the native endpoint. Only set `OPENCODE_GO_PROXY_NATIVE_BASE_URL` to an
-endpoint you trust with that native authorization.
+authorization and Codex identity headers (`version`, `ChatGPT-Account-ID`,
+`originator`, `OpenAI-Beta`, `session-id`/`thread-id` and their aliases) to
+the configured native HTTPS endpoint. It does not store that authorization,
+convert it into an OpenCode credential, or send the OpenCode key to the
+native endpoint. Only set `OPENCODE_GO_PROXY_NATIVE_BASE_URL` to an endpoint
+you trust with that native authorization.
 
 ## Network exposure
 

@@ -16,6 +16,36 @@ from opencode_go_proxy.protocol import (
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_codex_agent_messages_keep_task_and_reply_bodies(self) -> None:
+        for kind, body in (("NEW_TASK", "Inspect the parser.\nReport errors."), ("MESSAGE", "Found one error.")):
+            with self.subTest(kind=kind):
+                header = f"Message Type: {kind}\nTask name: /root/parser\nSender: /root\nPayload:\n"
+                item = {
+                    "type": "agent_message",
+                    "author": "/root",
+                    "recipient": "/root/parser",
+                    "content": [
+                        {"type": "input_text", "text": header},
+                        {"type": "encrypted_content", "encrypted_content": body},
+                    ],
+                }
+                chat, _, _ = responses_payload_to_chat_payload(
+                    {"model": "opencode-go/deepseek-v4.1-flash", "input": [item]}
+                )
+                message, = chat["messages"]
+                self.assertEqual(message["role"], "user")
+                self.assertTrue(message["content"].startswith(header))
+                self.assertTrue(message["content"].endswith(body))
+                self.assertEqual(item["content"][1]["type"], "encrypted_content")
+
+    def test_encrypted_parts_outside_agent_messages_are_not_text(self) -> None:
+        opaque = {"type": "encrypted_content", "encrypted_content": "opaque"}
+        messages, _ = protocol.responses_input_to_chat_messages({"input": [
+            {"type": "reasoning", "content": [opaque]},
+            {"type": "message", "role": "assistant", "content": [opaque, {"type": "output_text", "text": "OK"}]},
+        ]})
+        self.assertEqual(messages, [{"role": "assistant", "content": "OK"}])
+
     def test_string_input_maps_to_user_message(self) -> None:
         chat, _model, stats = responses_payload_to_chat_payload(
             {"model": "deepseek-v4-flash", "instructions": "be terse", "input": "hello"}

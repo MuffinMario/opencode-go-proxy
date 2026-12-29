@@ -8,6 +8,7 @@ required to be https unless the local-development escape hatch is set.
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -31,11 +32,41 @@ Json = dict[str, Any]
 NATIVE_BASE_URL_DEFAULT = "https://chatgpt.com/backend-api/codex"
 NATIVE_BASE_URL_ENV = "OPENCODE_GO_PROXY_NATIVE_BASE_URL"
 NATIVE_INSECURE_ENV = "OPENCODE_GO_PROXY_NATIVE_ALLOW_INSECURE"
+# Codex appends `/responses` to the already-versioned base URL
+# (`https://chatgpt.com/backend-api/codex` or `https://api.openai.com/v1`),
+# so the default native path carries no `/v1` segment.
+NATIVE_RESPONSES_PATH_DEFAULT = "/responses"
+NATIVE_RESPONSES_PATH_ENV = "OPENCODE_GO_PROXY_NATIVE_RESPONSES_PATH"
+# Opt-in local debugging: write each forwarded native request (headers with
+# Authorization redacted, plus the JSON body) to this directory.
+NATIVE_DUMP_DIR_ENV = "OPENCODE_GO_PROXY_NATIVE_DUMP_DIR"
 NATIVE_PROVIDER = "native"
 
-# The fixed headers relayed from the client request, plus every x-* header
-# that is not an x-opencode-go-* proxy control header.
-FORWARD_HEADERS = ("authorization", "content-type", "accept", "user-agent")
+# codex-router's summary envelope (see compaction.py): "kcr1:" + base64.
+PROXY_COMPACTION_PREFIX = "kcr1:"
+PROXY_SUMMARY_MARKER = "[Compacted conversation summary]"
+
+# Client headers the ChatGPT Codex backend uses to authenticate and route:
+# the OAuth bearer, the account selector, the beta marker, the CLI identity
+# (`originator`), the client version, and the conversation affinity ids.
+# Codex 0.172 sends hyphenated `session-id`/`thread-id`; older clients and
+# the desktop app use underscore aliases. `/backend-api/codex` answers 404
+# when these are missing or inconsistent, masking what is really an auth
+# failure, so they must survive the relay alongside content headers.
+FORWARD_HEADERS = (
+    "authorization",
+    "chatgpt-account-id",
+    "openai-beta",
+    "originator",
+    "version",
+    "session-id",
+    "thread-id",
+    "session_id",
+    "conversation_id",
+    "content-type",
+    "accept",
+    "user-agent",
+)
 
 # Headers that must never be forwarded end-to-end (RFC 9110 hop-by-hop plus
 # anything a relay owns itself).
@@ -63,6 +94,13 @@ def resolve_native_base_url(explicit: str | None = None) -> str:
     return NATIVE_BASE_URL_DEFAULT
 
 
+def resolve_native_responses_path(explicit: str | None = None) -> str:
+    """Responses path appended to the base URL (operator-overridable)."""
+    value = explicit or os.environ.get(NATIVE_RESPONSES_PATH_ENV) or NATIVE_RESPONSES_PATH_DEFAULT
+    value = value.strip() or NATIVE_RESPONSES_PATH_DEFAULT
+    return value if value.startswith("/") else "/" + value
+
+
 def _forwarded_headers(handler: Any) -> dict[str, str]:
     headers: dict[str, str] = {}
     for name in FORWARD_HEADERS:
@@ -74,6 +112,93 @@ def _forwarded_headers(handler: Any) -> dict[str, str]:
         if lowered.startswith("x-") and not lowered.startswith("x-opencode-go-"):
             headers[lowered] = value
     return headers
+
+
+def _dump_native_request(
+    request_id: str, url: str, headers: dict[str, str], payload: Json, path: str | None
+) -> None:
+    """Write one forwarded native request for local debugging (opt-in).
+
+    Authorization values are redacted; everything else is written verbatim so
+    a failing upstream request can be reproduced. Disabled unless
+    ``OPENCODE_GO_PROXY_NATIVE_DUMP_DIR`` is set.
+    """
+    directory = os.environ.get(NATIVE_DUMP_DIR_ENV)
+    if not directory:
+        return
+    safe_headers = {
+        name: ("***" if name.lower() == "authorization" else value)
+        for name, value in headers.items()
+    }
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, f"{request_id}.json"), "w", encoding="utf-8") as handle:
+            json.dump(
+                {"url": url, "path": path, "headers": safe_headers, "body": payload},
+                handle,
+            )
+    except OSError:  # pragma: no cover - debugging aid must never fail a turn
+        pass
+
+
+def _decode_proxy_summary(value: Any) -> str | None:
+    """Decode this proxy's ``kcr1:`` compaction summaries (see compaction.py)."""
+    if not isinstance(value, str) or not value.startswith(PROXY_COMPACTION_PREFIX):
+        return None
+    try:
+        return base64.b64decode(
+            value[len(PROXY_COMPACTION_PREFIX):], validate=True
+        ).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _sanitize_input_items(payload: Json) -> Json:
+    """Make input history safe for the stateless native backend.
+
+    1. ``kcr1:`` compaction items written by this proxy become a plain user
+       message with the decoded summary: the backend cannot decrypt them and
+       answers 400 ("encrypted content could not be verified").
+    2. ``context_compaction`` items are the app's turn-item type, not a valid
+       native input type; without a decodable summary they are dropped.
+    3. Remaining item ids are stripped. With ``store: false`` the backend
+       404s on ids it did not issue; the Go translation synthesizes
+       ``rs_<hex>`` / ``msg_<hex>`` ids, so a provider switch after a Go
+       compaction would fail on those ids. ``call_id`` (tool pairing) and
+       ``encrypted_content`` (native reasoning/compaction payloads) stay;
+       ``item_reference`` keeps its id.
+    """
+    input_value = payload.get("input")
+    if not isinstance(input_value, list):
+        return payload
+    sanitized: list[Any] = []
+    for item in input_value:
+        if isinstance(item, dict) and item.get("type") in {"compaction", "context_compaction"}:
+            summary = _decode_proxy_summary(item.get("encrypted_content"))
+            if summary is not None:
+                sanitized.append(
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": f"{PROXY_SUMMARY_MARKER}\n{summary}",
+                            }
+                        ],
+                    }
+                )
+                continue
+            if item.get("type") == "context_compaction":
+                continue
+        if (
+            isinstance(item, dict)
+            and "id" in item
+            and item.get("type") != "item_reference"
+        ):
+            item = {key: value for key, value in item.items() if key != "id"}
+        sanitized.append(item)
+    return {**payload, "input": sanitized}
 
 
 def _require_https(base_url: str) -> None:
@@ -177,27 +302,43 @@ def _relay_stream(
     return outcome
 
 
-def relay_native_request(handler: Any, payload: Json, config: ProxyConfig, request_id: str) -> None:
-    """POST the payload to {base}/v1/responses and relay the response.
+def relay_native_request(
+    handler: Any,
+    payload: Json,
+    config: ProxyConfig,
+    request_id: str,
+    *,
+    path: str | None = None,
+) -> None:
+    """POST the payload to {base}{responses-path} and relay the response.
 
-    The JSON payload is sent semantically unchanged (parsed and re-serialized;
-    whitespace and key order are not preserved). Non-stream: upstream status,
-    safe headers, and raw body. Stream: the SSE head is committed only after
-    the backend answers 200, then every line is relayed unchanged. A non-200
-    upstream answer is relayed with its own status and body before any SSE is
-    committed. The backend base URL must be https unless the local-testing
-    escape hatch is set.
+    The JSON payload is semantically unchanged except that input items are
+    sanitized for the stateless backend: proxy ``kcr1:`` summaries become text
+    messages and item ids are dropped (the backend 404s on ids it did not
+    issue). Non-stream: upstream status, safe headers, and raw body. Stream:
+    the SSE head is committed only after the backend answers 200, then every
+    line is relayed unchanged. A non-200 upstream answer is relayed with its
+    own status and body before any SSE is committed. The backend base URL must
+    be https unless the local-testing escape hatch is set. A v1 compaction
+    request (``path`` ending in ``/compact``) keeps that suffix on the native
+    leg.
     """
     started = time.time()
     model = payload.get("model") or "unknown"
+    payload = _sanitize_input_items(payload)
     base_url = resolve_native_base_url()
     _require_https(base_url)
-    url = f"{base_url}/v1/responses"
+    responses_path = resolve_native_responses_path()
+    if path is not None and path.rstrip("/").endswith("/compact"):
+        responses_path = responses_path.rstrip("/") + "/compact"
+    url = f"{base_url}{responses_path}"
     raw_payload = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    headers = _forwarded_headers(handler)
+    _dump_native_request(request_id, url, headers, payload, path)
     request = urllib.request.Request(
         url,
         data=raw_payload,
-        headers=_forwarded_headers(handler),
+        headers=headers,
         method="POST",
     )
     trace(
@@ -212,6 +353,13 @@ def relay_native_request(handler: Any, payload: Json, config: ProxyConfig, reque
     except urllib.error.HTTPError as exc:
         body = exc.read()
         content_type = (exc.headers.get("content-type") if exc.headers else None) or "application/json"
+        trace(
+            "native.upstream_error",
+            request_id=request_id,
+            status=exc.code,
+            url=url,
+            body=body[:512].decode("utf-8", "replace"),
+        )
         _relay_status(handler, exc.code, content_type, body, exc.headers)
         record_usage_event(
             model=model, status=exc.code,

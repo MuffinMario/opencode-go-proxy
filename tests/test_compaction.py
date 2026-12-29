@@ -350,6 +350,17 @@ def test_has_compaction_trigger_last_item_only() -> None:
     assert not compaction.has_compaction_trigger({"input": None})
 
 
+def test_render_transcript_keeps_agent_task_body() -> None:
+    task = {
+        "type": "agent_message",
+        "content": [
+            {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+            {"type": "encrypted_content", "encrypted_content": "Check the parser."},
+        ],
+    }
+    assert compaction.render_transcript([task]).endswith("Check the parser.")
+
+
 def test_render_transcript_skips_trigger_and_bounds_to_tail() -> None:
     input_items = conversation_input("A" * 10, "B" * 10) + [{"type": "compaction_trigger"}]
     transcript = compaction.render_transcript(input_items, budget=12)
@@ -446,7 +457,9 @@ def test_v2_context_compaction_trigger_streams_expected_sse_sequence(
     added = events[1]
     assert added["output_index"] == 0
     item = added["item"]
-    assert item["type"] == "context_compaction"
+    # The wire type Codex's v2 collector counts. ``context_compaction`` is the
+    # app's turn-item type; emitting it here fails with "got 0 from 1".
+    assert item["type"] == "compaction"
     assert item["id"].startswith("cmp_")
     assert compaction.decode_summary(item["encrypted_content"]) == SUMMARY_TEXT
     assert events[3]["response"]["status"] == "completed"
@@ -480,7 +493,7 @@ def test_v2_compaction_trigger_type_also_detected(
         conn.close()
     events = sse_events(raw)
     assert [event["type"] for event in events][:2] == ["response.created", "response.output_item.added"]
-    assert events[1]["item"]["type"] == "context_compaction"
+    assert events[1]["item"]["type"] == "compaction"
     assert mock_upstream.behavior.count == 1
 
 
@@ -496,7 +509,7 @@ def test_v2_non_stream_returns_json_shape(
     assert status == 200, raw
     body = json.loads(raw)
     assert body["status"] == "completed"
-    assert body["output"][0]["type"] == "context_compaction"
+    assert body["output"][0]["type"] == "compaction"
     assert compaction.decode_summary(body["output"][0]["encrypted_content"]) == SUMMARY_TEXT
 
 
@@ -540,7 +553,7 @@ def test_post_compaction_history_is_not_hijacked(
     assert status == 200, raw
     body = json.loads(raw)
     assert body["status"] == "completed"
-    assert all(item["type"] != "context_compaction" and item["type"] != "compaction" for item in body["output"])
+    assert all(item["type"] not in {"compaction", "context_compaction"} for item in body["output"])
     assert body["output"][0]["content"][0]["text"] == SUMMARY_TEXT
     assert mock_upstream.behavior.count == 1
 
